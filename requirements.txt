@@ -1,0 +1,5 @@
+openai>=2.48,<3
+python-dotenv>=1.2,<2
+ipykernel>=6.31,<7
+# For evals.py only, to send traces. Needs Python 3.11 or newer.
+langsmith>=0.18,<1; python_version >= "3.11"

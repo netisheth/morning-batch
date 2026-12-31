@@ -3,7 +3,6 @@
 Tools never call each other. Each takes a store connection plus plain inputs
 and returns a dict, or raises Refused. Only execute_plan changes orders or stock.
 """
-import inspect
 import json
 from datetime import date
 
@@ -201,8 +200,6 @@ def check_rules(conn, plan_id):
 # ---------- Act tools ----------
 
 def request_approval(conn, plan_id, reasons, assumptions=()):
-    check_texts(reasons)
-    check_texts(assumptions)
     plan = rules.load_plan(conn, plan_id)
     request = conn.execute("SELECT * FROM approval_requests WHERE plan_id = ?", [plan_id]).fetchone()
     if request is None:
@@ -360,9 +357,24 @@ def check_units(units):
         raise Refused("BAD_INPUT", f"{units} is not a whole number above zero", "Correct the quantity")
 
 
-def check_texts(texts):
-    if not isinstance(texts, (list, tuple)) or not all(isinstance(text, str) for text in texts):
-        raise Refused("BAD_INPUT", f"{texts} must be a list of sentences", "Send a list of text")
+def check_inputs(arguments, schema):
+    """Input names and types must match the schema. A wrong type can be dangerous:
+    Python treats the text "false" as true, which would accept an estimate."""
+    unknown = [name for name in arguments if name not in schema["properties"]]
+    absent = [name for name in schema["required"] if name not in arguments]
+    wrong = [name for name, value in arguments.items()
+             if name not in unknown and not has_type(value, schema["properties"][name])]
+    if unknown or absent or wrong:
+        raise Refused("BAD_INPUT", f"Unknown inputs: {unknown}. Missing: {absent}. Wrong type: {wrong}.",
+                      f"This tool takes {list(schema['properties'])}")
+
+
+def has_type(value, schema):
+    if schema["type"] == "array":
+        return isinstance(value, list) and all(has_type(one, schema["items"]) for one in value)
+    # type() and not isinstance(), because Python counts True as an integer
+    allowed = {"string": [str], "integer": [int], "number": [int, float], "boolean": [bool], "object": [dict]}
+    return type(value) in allowed[schema["type"]]
 
 
 def check_adjustments(adjustments):
@@ -378,11 +390,29 @@ def check_adjustments(adjustments):
 
 # ---------- The tool list and the one way to run a tool ----------
 
+# Building blocks for the input schemas, which tell the LLM what each tool accepts.
+ITEM = {"type": "string", "enum": list(data.ITEMS)}
+SUPPLIER = {"type": "string", "enum": list(data.SUPPLIERS)}
+CAFE_LIST = {"type": "array", "items": {"type": "string", "enum": data.CAFES}}
+TEXT_LIST = {"type": "array", "items": {"type": "string"}}
+DATE = {"type": "string", "description": "YYYY-MM-DD"}
+SLOT = {"type": "string", "description": "morning, midday or a time such as 10:00"}
+ADJUSTMENT = {"type": "object", "additionalProperties": False, "required": ["cafe", "factor", "reason"],
+              "properties": {"cafe": {"type": "string", "enum": data.CAFES + ["all"]},
+                             "factor": {"type": "number"}, "reason": {"type": "string"}}}
+
+
+def inputs(properties, required=()):
+    return {"type": "object", "properties": properties, "required": list(required),
+            "additionalProperties": False}
+
+
 # The LLM reads these descriptions to choose a tool. Each one says what the tool does, when to use it, its inputs, and what to watch for.
 # "writes" is the full list of tables a tool may change; SQLite enforces it.
 TOOLS = {
     "get_status": {
         "function": get_status, "writes": [],
+        "input_schema": inputs({"cafes": CAFE_LIST, "items": {"type": "array", "items": ITEM}}),
         "description": """Read the current state: simulated time, stock, today's sales, orders and today's transfers.
 Use it at the start of every run and again whenever something may have changed.
 Inputs: cafes and items are optional lists; leave them out to see everything.
@@ -392,6 +422,7 @@ Orders cover today's deliveries and later ones, and a status of "canceled" means
 
     "get_supplier_info": {
         "function": get_supplier_info, "writes": [],
+        "input_schema": inputs({"item": ITEM, "delivery_date": DATE}, required=["item", "delivery_date"]),
         "description": """Read every supplier's published terms for one item and delivery date: price, minimum,
 delivery fee, delivery slots, order-by times, chance of canceling and recorded waivers.
 Use it to explain a supplier choice or see who is still open. optimize_plan already compares
@@ -401,6 +432,9 @@ It shows published terms only. To find out whether a supplier would make an exce
 
     "ask_supplier": {
         "function": ask_supplier, "writes": ["supplier_requests", "waivers"],
+        "input_schema": inputs({"supplier": SUPPLIER, "item": ITEM, "quantity": {"type": "integer"},
+                                "delivery_date": DATE, "slot": SLOT},
+                               required=["supplier", "item", "quantity", "delivery_date", "slot"]),
         "description": """Ask one supplier whether it would deliver a quantity of one item in one slot.
 Use it only when published terms do not cover what you need, such as a quantity below the minimum
 or a different delivery time. Asking is not ordering.
@@ -413,6 +447,11 @@ cost includes any surcharge. A counteroffer is not agreed until you ask again on
 
     "forecast_demand": {
         "function": forecast_demand, "writes": ["forecasts"],
+        "input_schema": inputs({"item": ITEM, "for_date": DATE,
+                                "window": {"type": "string", "enum": ["full_day", "after_10am", "rest_of_day"]},
+                                "cafes": CAFE_LIST,
+                                "adjustments": {"type": "array", "items": ADJUSTMENT}},
+                               required=["item", "for_date"]),
         "description": """Look up low, expected and high demand per cafe for one item on one date.
 Returns a forecast_id, which optimize_plan needs.
 Inputs: item, for_date as YYYY-MM-DD, and optionally cafes (a list; all if left out).
@@ -425,6 +464,15 @@ because the manager sees it. It applies to this forecast only."""},
 
     "optimize_plan": {
         "function": optimize_plan, "writes": ["plans"],
+        "input_schema": inputs({"forecast_id": {"type": "string"},
+                                "compare": {"type": "array", "items": {"type": "string", "enum": ["order", "transfer"]}},
+                                "slot": SLOT,
+                                "excluded_suppliers": {"type": "array", "items": SUPPLIER},
+                                "only_supplier": SUPPLIER,
+                                "fixed_total": {"type": "integer"},
+                                "accept_estimates": {"type": "boolean"},
+                                "replaces_order_id": {"type": "string"}},
+                               required=["forecast_id"]),
         "description": """Turn a forecast into costed options, best first, each with a plan_id. This is the only
 source of quantities and costs; never work them out yourself. It saves plans but orders nothing.
 It subtracts stock and open orders, and uses the forecast's item and date.
@@ -441,6 +489,7 @@ Inputs: forecast_id, plus these if needed:
 
     "check_rules": {
         "function": check_rules, "writes": [],
+        "input_schema": inputs({"plan_id": {"type": "string"}}, required=["plan_id"]),
         "description": """Test a saved plan against every cafe and supplier rule, using current stock and time.
 Use it before request_approval, and again if time has passed or something has changed.
 Input: plan_id.
@@ -449,6 +498,8 @@ and offer the best alternative. Passing does not mean the manager has approved t
 
     "request_approval": {
         "function": request_approval, "writes": ["approval_requests"],
+        "input_schema": inputs({"plan_id": {"type": "string"}, "reasons": TEXT_LIST, "assumptions": TEXT_LIST},
+                               required=["plan_id", "reasons"]),
         "description": """Ask the manager to approve one plan, or read their answer if you already asked.
 Every order and every transfer needs this. You cannot approve a plan yourself.
 Inputs: plan_id, reasons (a list of short sentences on why this plan is best) and assumptions (a list
@@ -460,6 +511,7 @@ An approval covers this exact plan_id only."""},
 
     "execute_plan": {
         "function": execute_plan, "writes": ["orders", "transfers", "stock"],
+        "input_schema": inputs({"plan_id": {"type": "string"}}, required=["plan_id"]),
         "description": """Place the order or make the transfer in an approved plan. This is the only tool that
 changes orders or stock, and it cannot be undone.
 Use it only after request_approval returns "approved" for the same plan_id.
@@ -470,8 +522,10 @@ reason and follow next_step. Do not simply retry."""},
 }
 
 
-def call_tool(db_path, name, **arguments):
+def call_tool(db_path, name, /, **arguments):
     """Run one tool in one transaction, with limited store access, and log it."""
+    # LLMs often send null for an input they mean to leave out.
+    arguments = {key: value for key, value in arguments.items() if value is not None}
     writable = TOOLS[name]["writes"] if name in TOOLS else []
     conn = store.open_store_for_tool(db_path, writable + ["tool_log"])
     try:
@@ -479,12 +533,8 @@ def call_tool(db_path, name, **arguments):
         try:
             if name not in TOOLS:
                 raise Refused("UNKNOWN_TOOL", f"There is no tool {name}", f"Use one of {list(TOOLS)}")
-            function = TOOLS[name]["function"]
-            try:
-                inspect.signature(function).bind(conn, **arguments)
-            except TypeError as error:
-                raise Refused("BAD_INPUT", str(error), "Check the tool's inputs")
-            result = {"ok": True, **function(conn, **arguments)}
+            check_inputs(arguments, TOOLS[name]["input_schema"])
+            result = {"ok": True, **TOOLS[name]["function"](conn, **arguments)}
             conn.execute("COMMIT")
         except Refused as refusal:
             conn.execute("ROLLBACK")   # a refused call leaves nothing behind except its log line

@@ -23,3 +23,9 @@ HIGH_PERCENTILE = 0.90
 # Used by the timers from step 3 onward; nothing reads these yet
 TRANSFER_CHECK_TIMES = ["11:00", "14:00"]
 REMINDER_MINUTES_BEFORE_CUTOFF = 15
+
+# The agent
+MODEL = "anthropic/claude-haiku-5.5"   # any OpenRouter model that supports tools
+REASONING_EFFORT = "medium"            # how much the model thinks: low, medium or high
+MAX_REPLY_TOKENS = 8000                # per reply, including its thinking
+MAX_TOOL_CALLS = 20                    # then the run stops and hands over to the manager
